@@ -23,9 +23,8 @@ sgl-project/sglang, next to those of the other SGLang-built wheels.
 - `sm_90a`, plus `sm_80`/`sm_86` (A100, A10, L40, 4090). No SM100+ targets.
 - BF16, FP16 and FP8 (E4M3).
 - x86_64 Linux, CUDA 13 (`+cu13x`), one abi3 wheel for CPython 3.10+.
-- A released wheel pins the torch it was built with (set by sglang's
-  `docker/sgl-fa3.Dockerfile`): the extension uses the regular torch C++ ABI, so
-  it only loads against that torch. The source tree does not pin torch.
+- `TORCH_TARGET_VERSION=0x020B000000000000` targets PyTorch 2.11's stable C++ ABI.
+  The same binary supports PyTorch 2.11 and newer; the CUDA and GPU requirements still apply.
 
 ## Usage
 
@@ -33,8 +32,8 @@ sgl-project/sglang, next to those of the other SGLang-built wheels.
 from sgl_fa3 import flash_attn_varlen_func, flash_attn_with_kvcache, get_scheduler_metadata
 ```
 
-The ops are registered as `torch.ops.sgl_fa3.fwd` and
-`torch.ops.sgl_fa3.get_scheduler_metadata`.
+The Python package uses `torch.ops.load_library` to register
+`torch.ops.sgl_fa3.fwd` and `torch.ops.sgl_fa3.get_scheduler_metadata`.
 
 ## Building
 

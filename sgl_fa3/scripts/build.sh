@@ -6,7 +6,6 @@
 #                   The wheel is abi3 (cp310-abi3) and serves CPython 3.10+.
 #   CUDA_VERSION:   a CUDA 13.x toolkit, e.g. 13.4 (wheel tagged +cu134)
 #   SGLANG_SRC:     a checkout of sgl-project/sglang, which owns the build image
-#                   (and so the torch the wheel is built against and pinned to)
 #                   (docker/sgl-fa3.Dockerfile) and the wheel retag script
 #                   (scripts/rename_sgl_fa3_whl.sh).
 #
@@ -105,21 +104,7 @@ echo "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL}"
 # Cleared in here, not on the host: earlier runs left them root-owned.
 rm -rf dist dist-pypi
 
-# Pin the wheel to the torch it is built against (the regular torch C++ ABI only
-# loads against that torch). pyproject.toml keeps torch unpinned, so the pin is
-# written for the build only and restored afterwards.
-torch_ver=$(python3 -c "import torch; print(torch.__version__.split(\"+\")[0])")
-cp pyproject.toml /tmp/pyproject.toml.orig
-trap "cat /tmp/pyproject.toml.orig > pyproject.toml" EXIT
-python3 - "${torch_ver}" <<PY
-import pathlib, sys
-path = pathlib.Path("pyproject.toml")
-text = path.read_text()
-unpinned = "dependencies = [\"torch\"]"
-assert text.count(unpinned) == 1, "expected one unpinned torch dependency"
-path.write_text(text.replace(unpinned, "dependencies = [\"torch==%s\"]" % sys.argv[1]))
-PY
-
+# Keep the stable ABI runtime minimum from pyproject.toml, independent of the build image.
 python3 -m pip wheel . --no-build-isolation --no-deps -w dist -Cbuild-dir=build -v
 bash /rename_whl.sh dist '"${CU_TAG}"' '"${ARCH}"'
 
