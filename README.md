@@ -17,8 +17,11 @@ Paper: https://tridao.me/publications/flash2/flash2.pdf
 ![FlashAttention-2](assets/flashattention_logo.png)
 
 
-## Usage
+## Stable ABI draft: [sgl-fa3](sgl_fa3/)
 
+This repo hosts a stable ABI version of the original (CUDA-only for now), meaning this wheel can build with one torch version and run with another. It is purely agent-translated so far and verified with unit tests. Jane Xu has not yet reviewed the code for simplicity/make-sense-ness.
+
+## Usage
 We've been very happy to see FlashAttention being widely adopted in such a short
 time after its release. This [page](https://github.com/Dao-AILab/flash-attention/blob/main/usage.md)
 contains a partial list of places where FlashAttention is being used.

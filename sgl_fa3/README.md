@@ -9,6 +9,10 @@ torch op registration, the Python wrapper, the tests and the wheel build script.
 The build image, the wheel retag script and the release index script live in
 sgl-project/sglang, next to those of the other SGLang-built wheels.
 
+## Stable ABI draft
+
+This repo hosts a stable ABI version of the original (CUDA-only for now), meaning this wheel can build with one torch version and run with another. It is purely agent-translated so far and verified with unit tests. Jane Xu has not yet reviewed the code for simplicity/make-sense-ness.
+
 ## What is built
 
 - Forward only (`FLASHATTENTION_DISABLE_BACKWARD`); sparse mask kernels off by default.
