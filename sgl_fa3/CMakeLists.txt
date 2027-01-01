@@ -37,7 +37,7 @@ if (CUDAToolkit_VERSION VERSION_LESS "12.4")
 endif()
 
 # Torch
-find_package(Torch REQUIRED)
+find_package(Torch 2.11 REQUIRED)
 
 # Torch's CMake config appends `-gencode` flags for the local GPU; drop them so
 # only the targets listed below are compiled.
@@ -146,7 +146,6 @@ Python_add_library(_C MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI ${SGL_F
 
 target_compile_options(_C PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${SGL_FA3_CUDA_FLAGS}>)
 target_include_directories(_C PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${repo-cutlass_SOURCE_DIR}/include
     ${repo-cutlass_SOURCE_DIR}/tools/util/include
     ${SGL_FA3_HOPPER_DIR}
@@ -172,6 +171,7 @@ endif()
 if (NOT SGL_FA3_ENABLE_SPARSE_MASK)
     list(APPEND SGL_FA3_COMPILE_DEFS FLASHATTENTION_DISABLE_SPARSE_MASK)
 endif()
-target_compile_definitions(_C PRIVATE ${SGL_FA3_COMPILE_DEFS})
+target_compile_definitions(_C PRIVATE ${SGL_FA3_COMPILE_DEFS}
+    "$<$<COMPILE_LANGUAGE:CXX>:USE_CUDA;TORCH_STABLE_ONLY;TORCH_TARGET_VERSION=0x020B000000000000ULL>")
 
 install(TARGETS _C LIBRARY DESTINATION sgl_fa3)
