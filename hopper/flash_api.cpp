@@ -28,6 +28,7 @@ inline at::cuda::CUDAGuard make_cuda_guard_from_tensor(const at::Tensor& t) {
 } // namespace
 
 void set_params_fprop(Flash_fwd_params &params,
+                      at::ScalarType q_type,
                       // sizes
                       const size_t b,
                       const size_t seqlen_q,
@@ -59,8 +60,8 @@ void set_params_fprop(Flash_fwd_params &params,
     // Reset the parameters
     params = {};
 
-    params.is_bf16 = q.dtype() == torch::kBFloat16;
-    params.is_e4m3 = q.dtype() == torch::kFloat8_e4m3fn;
+    params.is_bf16 = q_type == at::ScalarType::BFloat16;
+    params.is_e4m3 = q_type == at::ScalarType::Float8_e4m3fn;
 
     // Set the pointers and strides.
     params.q_ptr = q.data_ptr();
@@ -139,8 +140,9 @@ void set_params_fprop(Flash_fwd_params &params,
     params.window_size_right = window_size_right;
     params.attention_chunk = attention_chunk;
 
-    params.arch = at::cuda::getCurrentDeviceProperties()->major * 10 + at::cuda::getCurrentDeviceProperties()->minor;
-    params.num_sm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount - sm_margin;
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    params.arch = dprops->major * 10 + dprops->minor;
+    params.num_sm = dprops->multiProcessorCount - sm_margin;
 
     #ifdef FLASHATTENTION_DISABLE_LOCAL
         TORCH_CHECK(!params.is_local, "This flash attention build does not support local attention.");
@@ -189,7 +191,7 @@ void set_params_dgrad(Flash_bwd_params &params,
                       bool deterministic=false,
                       int const sm_margin=0) {
 
-    set_params_fprop(params,
+    set_params_fprop(params, q.scalar_type(),
                      b, seqlen_q, seqlen_k, seqlen_q_rounded, seqlen_k_rounded, h, h_k, d, d_rounded,
                      q, k, v, out,
                      cu_seqlens_q_d,
@@ -592,8 +594,9 @@ mha_fwd_get_scheduler_metadata(
     params.window_size_left = window_size_left;
     params.window_size_right = window_size_right;
     params.attention_chunk = attention_chunk;
-    params.arch = at::cuda::getCurrentDeviceProperties()->major * 10 + at::cuda::getCurrentDeviceProperties()->minor;
-    params.num_sm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount - sm_margin;
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    params.arch = dprops->major * 10 + dprops->minor;
+    params.num_sm = dprops->multiProcessorCount - sm_margin;
     params.softcap = has_softcap ? 1.0f : 0.0f;
 
     params.page_size = page_size.has_value() ? page_size.value() : 1;
@@ -616,35 +619,25 @@ mha_fwd_get_scheduler_metadata(
 
     auto opts = seqused_k.options();
     // This needs to be set after get_num_splits
-    at::Tensor tile_count_semaphore;  // Contains the semaphore and optionally num_splits_dynamic
     bool const scheduler_needs_semaphore = params.arch >= 90 || params.num_splits > 1;
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     params.varlen_sort_batches = !params.is_local; // Use this value for Sort in scheduler template
     params.head_swizzle = params.is_causal || params.is_local; // Use this value for LPT in scheduler template
-    if (scheduler_needs_semaphore || use_prepare_varlen) {
-        int b_rounded = round_multiple(params.b, 4); // for 16 byte alignment of pointers
-        int num_prepare_batch_vectors = use_prepare_varlen ? 2 : 0;
-        if(params.varlen_sort_batches) { num_prepare_batch_vectors += 1; }
-        if(params.head_swizzle) { num_prepare_batch_vectors += 1; }
-        int head_swizzle_offset = b_rounded * (params.varlen_sort_batches ? 3 : 2);
-        int tile_count_semaphore_offset = b_rounded * num_prepare_batch_vectors;
-        // printf("(Metadata) num prepare batch vectors = %d.\n", num_prepare_batch_vectors);
-        tile_count_semaphore = torch::empty(
-            {int(scheduler_needs_semaphore) + tile_count_semaphore_offset},
-            opts.dtype(torch::kInt32));
-        // {num_splits_dynamic, num_m_blocks, varlen_batch_idx, num_nheads_in_l2}
-        params.num_splits_dynamic_ptr = use_prepare_varlen ? tile_count_semaphore.data_ptr<int>() : nullptr;
-        params.num_m_blocks_ptr =  use_prepare_varlen ? tile_count_semaphore.data_ptr<int>() + b_rounded : nullptr;
-        params.varlen_batch_idx_ptr =  use_prepare_varlen && params.varlen_sort_batches ? tile_count_semaphore.data_ptr<int>() + b_rounded * 2 : nullptr;
-        // params.num_n_blocks_ptr  = use_prepare_varlen && params.head_swizzle ? tile_count_semaphore.data_ptr<int>() + head_swizzle_offset : nullptr;
-        params.num_nheads_in_l2_ptr = use_prepare_varlen && params.head_swizzle ? tile_count_semaphore.data_ptr<int>() + head_swizzle_offset : nullptr;
-        if (scheduler_needs_semaphore) {
-            if (!use_prepare_varlen) { tile_count_semaphore.zero_(); }  // If varlen we'll manually do the zero-ing
-            params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>() + tile_count_semaphore_offset;
-        } else {
-            params.tile_count_semaphore = nullptr;
-        }
-    }
+    int b_rounded = round_multiple(params.b, 4); // for 16 byte alignment of pointers
+    int num_prepare_batch_vectors = 2;  // Standalone scheduler metadata is always varlen.
+    if (params.varlen_sort_batches) { num_prepare_batch_vectors += 1; }
+    if (params.head_swizzle) { num_prepare_batch_vectors += 1; }
+    int head_swizzle_offset = b_rounded * (params.varlen_sort_batches ? 3 : 2);
+    int tile_count_semaphore_offset = b_rounded * num_prepare_batch_vectors;
+    auto tile_count_semaphore = torch::empty(
+        {int(scheduler_needs_semaphore) + tile_count_semaphore_offset},
+        opts.dtype(torch::kInt32));
+    auto* metadata_ptr = tile_count_semaphore.data_ptr<int>();
+    params.num_splits_dynamic_ptr = metadata_ptr;
+    params.num_m_blocks_ptr = metadata_ptr + b_rounded;
+    params.varlen_batch_idx_ptr = params.varlen_sort_batches ? metadata_ptr + b_rounded * 2 : nullptr;
+    params.num_nheads_in_l2_ptr = params.head_swizzle ? metadata_ptr + head_swizzle_offset : nullptr;
+    params.tile_count_semaphore = scheduler_needs_semaphore ? metadata_ptr + tile_count_semaphore_offset : nullptr;
 
     if (use_prepare_varlen) {
         auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f, use_one_mma_wg(params));
@@ -727,27 +720,27 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
 
-    at::Tensor page_table;
-    const bool paged_KV = page_table_.has_value();
+    const auto pages = page_table_;
+    const bool paged_KV = pages.has_value();
     if (paged_KV) {
-        page_table = page_table_.value();
+        const auto& page_table = pages.value();
         CHECK_DEVICE(page_table);
         TORCH_CHECK(page_table.dtype() == torch::kInt32, "page_table must have dtype torch.int32");
         TORCH_CHECK(page_table.stride(-1) == 1, "page_table must have contiguous last dimension");
     }
 
-    at::Tensor cu_seqlens_q;
-    bool const is_varlen_q = cu_seqlens_q_.has_value();
+    const auto q_offsets = cu_seqlens_q_;
+    bool const is_varlen_q = q_offsets.has_value();
     if (is_varlen_q) {
-        cu_seqlens_q = cu_seqlens_q_.value();
+        const auto& cu_seqlens_q = q_offsets.value();
         CHECK_DEVICE(cu_seqlens_q); CHECK_CONTIGUOUS(cu_seqlens_q);
         TORCH_CHECK(cu_seqlens_q.dtype() == torch::kInt32, "cu_seqlens_q must have dtype torch.int32");
         TORCH_CHECK(max_seqlen_q_.has_value(), "max_seqlen_q must be provided if cu_seqlens_q is provided");
     }
-    at::Tensor cu_seqlens_k;
-    bool const is_varlen_k = cu_seqlens_k_.has_value();
+    const auto k_offsets = cu_seqlens_k_;
+    bool const is_varlen_k = k_offsets.has_value();
     if (is_varlen_k) {
-        cu_seqlens_k = cu_seqlens_k_.value();
+        const auto& cu_seqlens_k = k_offsets.value();
         CHECK_DEVICE(cu_seqlens_k); CHECK_CONTIGUOUS(cu_seqlens_k);
         TORCH_CHECK(cu_seqlens_k.dtype() == torch::kInt32, "cu_seqlens_k must have dtype torch.int32");
         TORCH_CHECK(max_seqlen_k_.has_value(), "max_seqlen_k must be provided if cu_seqlens_k is provided");
@@ -756,19 +749,19 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     }
 
     auto const sizes = q.sizes();
-    const int batch_size = !is_varlen_q ? sizes[0] : cu_seqlens_q.size(0) - 1;
+    const int batch_size = !is_varlen_q ? sizes[0] : q_offsets->size(0) - 1;
     int seqlen_q = !is_varlen_q ? sizes[1] : max_seqlen_q_.value();
     int total_q = !is_varlen_q ? batch_size * sizes[1] : sizes[0];
     int num_heads = q.size(-2);
     int const head_size = q.size(-1);
     int const head_size_v = v.size(-1);
-    int const max_num_pages_per_seq = !paged_KV ? 0 : page_table.size(1);
+    int const max_num_pages_per_seq = !paged_KV ? 0 : pages->size(1);
     int const num_pages = !paged_KV ? 0 : k.size(0);
     int const page_size = !paged_KV ? 1 : k.size(1);
     int const seqlen_k = !is_varlen_k ? (!paged_KV ? k.size(1) : max_num_pages_per_seq * page_size) : max_seqlen_k_.value();
     int const total_k = !is_varlen_k ? batch_size * k.size(1) : k.size(0);
     int const num_heads_k = k.size(-2);
-    int const batch_size_k = !paged_KV ? (!is_varlen_k ? k.size(0) : cu_seqlens_k.size(0) - 1) : page_table.size(0);
+    int const batch_size_k = !paged_KV ? (!is_varlen_k ? k.size(0) : k_offsets->size(0) - 1) : pages->size(0);
     double softmax_scale = 1.0 / sqrt(double(head_size));
     if (softmax_scale_.has_value()) {
         softmax_scale = softmax_scale_.value();
@@ -812,6 +805,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         CHECK_SHAPE(q, batch_size, seqlen_q, num_heads, head_size);
     } else {
         CHECK_SHAPE(q, total_q, num_heads, head_size);
+        const auto& cu_seqlens_q = q_offsets.value();
         CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     }
     if (!paged_KV) {
@@ -821,11 +815,13 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         } else {
             CHECK_SHAPE(k, total_k, num_heads_k, head_size);
             CHECK_SHAPE(v, total_k, num_heads_k, head_size_v);
+            const auto& cu_seqlens_k = k_offsets.value();
             CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
         }
     } else {
         CHECK_SHAPE(k, num_pages, page_size, num_heads_k, head_size);
         CHECK_SHAPE(v, num_pages, page_size, num_heads_k, head_size_v);
+        const auto& page_table = pages.value();
         CHECK_SHAPE(page_table, batch_size_k, max_num_pages_per_seq);
     }
 
@@ -870,9 +866,11 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 
     auto opts = q.options();
     auto out_type = q_type == at::ScalarType::Float8_e4m3fn ? at::ScalarType::BFloat16 : q_type;
-    at::Tensor out;
+    at::Tensor out = out_.has_value() ? out_.value()
+        : !is_varlen_q
+            ? torch::empty({batch_size, seqlen_q, num_heads, head_size_v}, opts.dtype(out_type))
+            : torch::empty({total_q, num_heads, head_size_v}, opts.dtype(out_type));
     if (out_.has_value()) {
-        out = out_.value();
         TORCH_CHECK(out.scalar_type() == out_type, "For FP16/BF16 input, output must have the same dtype as inputs. For FP8 input, output must have dtype BF16");
         CHECK_DEVICE(out);
         TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
@@ -881,10 +879,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         } else {
             CHECK_SHAPE(out, total_q, num_heads, head_size_v);
         }
-    } else {
-        out = !is_varlen_q
-            ? torch::empty({batch_size, seqlen_q, num_heads, head_size_v}, opts.dtype(out_type))
-            : torch::empty({total_q, num_heads, head_size_v}, opts.dtype(out_type));
     }
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
@@ -897,23 +891,20 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // Cast to char to avoid compiler warning about narrowing
     auto device_guard = make_cuda_guard_from_tensor(q);
 
-    at::Tensor softmax_lse;
-    if (!is_varlen_q) {
-        softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
-    } else {
-        softmax_lse = torch::empty({num_heads, total_q}, opts.dtype(at::kFloat));
-    }
+    at::Tensor softmax_lse = !is_varlen_q
+        ? torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat))
+        : torch::empty({num_heads, total_q}, opts.dtype(at::kFloat));
 
     Flash_fwd_params params;
-    set_params_fprop(params,
+    set_params_fprop(params, q_type,
                      batch_size,
                      seqlen_q, seqlen_k,
                      seqlen_q_rounded, seqlen_k_rounded,
                      num_heads, num_heads_k,
                      head_size, head_size_rounded,
                      q, k, v, out,
-                     !is_varlen_q ? nullptr : cu_seqlens_q.data_ptr(),
-                     !is_varlen_k ? nullptr : cu_seqlens_k.data_ptr(),
+                     !is_varlen_q ? nullptr : q_offsets->data_ptr(),
+                     !is_varlen_k ? nullptr : k_offsets->data_ptr(),
                      seqused_q_.has_value() ? seqused_q_.value().data_ptr() : nullptr,
                      seqused_k_.has_value() ? seqused_k_.value().data_ptr() : nullptr,
                      softmax_lse.data_ptr(),
@@ -933,8 +924,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         params.leftpad_k = static_cast<int *>(leftpad_k_.value().data_ptr());
     }
     if (paged_KV) {
-        params.page_table = page_table.data_ptr<int>();
-        params.page_table_batch_stride = page_table.stride(0);
+        params.page_table = pages->data_ptr<int>();
+        params.page_table_batch_stride = pages->stride(0);
     }
     params.page_size = page_size;
     params.num_pages = num_pages;
@@ -999,7 +990,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     params.only_qv = only_qv;
 
     // This needs to be set after get_num_splits
-    at::Tensor tile_count_semaphore;  // Contains the semaphore and optionally num_splits_dynamic
+    std::optional<at::Tensor> tile_count_semaphore;  // Contains the semaphore and optionally num_splits_dynamic
     // We don't use the persistent scheduler if Split and not Varlen
     bool const scheduler_needs_semaphore = params.arch >= 90
         ? (((params.is_causal || params.is_local) && (params.num_splits == 1)) || is_varlen)
@@ -1027,15 +1018,15 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             tile_count_semaphore = torch::empty({metadata_size}, opts.dtype(torch::kInt32));
         }
         if (scheduler_needs_semaphore && !use_prepare_varlen) {
-            tile_count_semaphore.zero_();  // If varlen we'll manually do the zero-ing
+            tile_count_semaphore->zero_();  // If varlen we'll manually do the zero-ing
         }
         // {num_splits_dynamic, num_m_blocks, varlen_batch_idx, num_nheads_in_l2}
-        params.num_splits_dynamic_ptr = use_prepare_varlen ? tile_count_semaphore.data_ptr<int>() : nullptr;
-        params.num_m_blocks_ptr =  use_prepare_varlen ? tile_count_semaphore.data_ptr<int>() + b_rounded : nullptr;
-        params.varlen_batch_idx_ptr =  use_prepare_varlen && params.varlen_sort_batches ? tile_count_semaphore.data_ptr<int>() + b_rounded * 2 : nullptr;
-        // params.num_n_blocks_ptr  = use_prepare_varlen && params.head_swizzle ? tile_count_semaphore.data_ptr<int>() + head_swizzle_offset : nullptr;
-        params.num_nheads_in_l2_ptr = use_prepare_varlen && params.head_swizzle ? tile_count_semaphore.data_ptr<int>() + head_swizzle_offset : nullptr;
-        params.tile_count_semaphore = scheduler_needs_semaphore ? tile_count_semaphore.data_ptr<int>() + tile_count_semaphore_offset : nullptr;
+        auto* metadata_ptr = tile_count_semaphore->data_ptr<int>();
+        params.num_splits_dynamic_ptr = use_prepare_varlen ? metadata_ptr : nullptr;
+        params.num_m_blocks_ptr = use_prepare_varlen ? metadata_ptr + b_rounded : nullptr;
+        params.varlen_batch_idx_ptr =  use_prepare_varlen && params.varlen_sort_batches ? metadata_ptr + b_rounded * 2 : nullptr;
+        params.num_nheads_in_l2_ptr = use_prepare_varlen && params.head_swizzle ? metadata_ptr + head_swizzle_offset : nullptr;
+        params.tile_count_semaphore = scheduler_needs_semaphore ? metadata_ptr + tile_count_semaphore_offset : nullptr;
         params.tile_count_semaphore_offset = tile_count_semaphore_offset; // might need to zero out semaphore later
     }
 
@@ -1105,18 +1096,19 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         params.kv_batch_idx = reinterpret_cast<int *>(kv_batch_idx.data_ptr());
     }
 
-    at::Tensor out_accum, softmax_lse_accum;
-    auto outaccum_type = at::ScalarType::Float;
-    if (params.num_splits > 1) {
-        TORCH_CHECK(params.num_splits <= 256, "num_splits > 256 not supported");
+    const bool split = params.num_splits > 1;
+    TORCH_CHECK(params.num_splits <= 256, "num_splits > 256 not supported");
+    // Unsplit calls still return two undefined tensors.
+    at::Tensor out_accum = !split ? at::Tensor() : !is_varlen_q
+        ? torch::empty({params.num_splits, batch_size, num_heads, seqlen_q, head_size_v}, opts.dtype(at::kFloat))
+        : torch::empty({params.num_splits, num_heads, total_q, head_size_v}, opts.dtype(at::kFloat));
+    at::Tensor softmax_lse_accum = !split ? at::Tensor() : !is_varlen_q
+        ? torch::empty({params.num_splits, batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat))
+        : torch::empty({params.num_splits, num_heads, total_q}, opts.dtype(at::kFloat));
+    if (split) {
         if (!is_varlen_q) {
-            out_accum = torch::empty({params.num_splits, batch_size, num_heads, seqlen_q, head_size_v}, opts.dtype(outaccum_type));
-            softmax_lse_accum = torch::empty({params.num_splits, batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
             params.oaccum_batch_stride = out_accum.stride(1);
             params.lseaccum_batch_stride = softmax_lse_accum.stride(1);
-        } else {
-            out_accum = torch::empty({params.num_splits, num_heads, total_q, head_size_v}, opts.dtype(outaccum_type));
-            softmax_lse_accum = torch::empty({params.num_splits, num_heads, total_q}, opts.dtype(at::kFloat));
         }
         params.is_fp32 = false;
         params.oaccum_ptr = out_accum.data_ptr();
@@ -1250,7 +1242,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             run_mha_fwd_combine(params, stream, true /*enable_pdl*/);
         } else if (scheduler_needs_semaphore && params.skip_scheduler_metadata_computation) {
             // need to zero out the semaphore in this case
-            tile_count_semaphore.index({torch::indexing::Slice(params.tile_count_semaphore_offset, params.tile_count_semaphore_offset + 1)}).zero_();
+            tile_count_semaphore->index({torch::indexing::Slice(params.tile_count_semaphore_offset, params.tile_count_semaphore_offset + 1)}).zero_();
         }
     } else if (total_q > 0 && num_heads_k > 0) {
         // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
